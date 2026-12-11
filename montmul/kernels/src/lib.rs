@@ -2238,6 +2238,9 @@ pub fn t_pointwise(t: Tab, o1: *mut F1, o2: *mut F2, a1: *const F1, a2: *const F
     }
 }
 
+pub mod lbsf;
+pub use lbsf::*;
+
 /// Forward transforms of per-vector limb strings (k limbs each, stride k) into d.
 #[kernel]
 pub fn t_load_forward(t: Tab, lim: *const u32, k: u32, d1: *mut F1, d2: *mut F2, first: u32) {

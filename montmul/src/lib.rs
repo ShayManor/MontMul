@@ -17,6 +17,8 @@ pub mod cpu;
 pub mod field;
 pub mod gmp;
 pub mod gpu;
+#[cfg(feature = "lbsf")]
+pub mod lbsf;
 pub mod multi;
 pub mod score;
 pub mod seq;
