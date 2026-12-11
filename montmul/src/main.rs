@@ -1,13 +1,14 @@
 //! Command-line front end:
 //!
-//!   montmul bench --backend cpu|gpu|gmp --bits B --slots S --steps K [--bare] [--csv PATH]
-//!   montmul prp --index N --backend cpu|gpu|gmp
-//!   montmul score --backend cpu|gpu|gmp [--slots S] [--label TEXT] [--ncu] [--csv PATH]
+//!   montmul bench --backend cpu|gpu|gmp --bits B --slots S --steps K [--base B] [--bare] [--csv PATH]
+//!   montmul prp --index N --backend cpu|gpu|gmp [--seq tribonacci|fibonacci|lucas]
+//!               [--engine auto|montgomery|lbsf] [--base B] [--strong] [--gerbicz-li L,B]
+//!   montmul score --backend cpu|gpu|gmp [--slots S] [--label TEXT] [--ring R] [--radix R] [--ncu] [--csv PATH]
 
 use anyhow::{Context, Result, bail, ensure};
 use montmul::score::{GMP_M5_SECONDS_PER_MODSQ_100K, Score, ScoreConfig, arm, best_slots, score};
-use montmul::seq::tribonacci;
-use montmul::{Backend, Cpu, Gmp, ModBatch, fermat};
+use montmul::seq::{fibonacci, lucas, tribonacci};
+use montmul::{Backend, Cpu, GerbiczLi, Gmp, ModBatch, RadixGrid, Ring, fermat, strong_prp};
 use rug::Integer;
 use rug::rand::RandState;
 use std::collections::HashMap;
@@ -22,9 +23,9 @@ use montmul::{Multi, gpu::Gpu};
 /// Per subcommand: the `--key value` options, then the bare `--flag`s it accepts.
 fn allowed(cmd: &str) -> (&'static [&'static str], &'static [&'static str]) {
     match cmd {
-        "bench" => (&["backend", "bits", "slots", "steps", "csv"], &["bare"]),
-        "prp" => (&["index", "backend"], &[]),
-        "score" => (&["backend", "slots", "label", "csv"], &["ncu"]),
+        "bench" => (&["backend", "bits", "slots", "steps", "csv", "base"], &["bare"]),
+        "prp" => (&["index", "backend", "seq", "engine", "base", "gerbicz-li"], &["strong"]),
+        "score" => (&["backend", "slots", "label", "csv", "ring", "radix"], &["ncu"]),
         "ncu-launch" => (&["slots"], &[]),
         _ => (&[], &[]),
     }
@@ -127,6 +128,7 @@ struct BenchOpts {
     bits: u32,
     slots: usize,
     steps: usize,
+    base: u32,
     bare: bool,
     csv: Option<PathBuf>,
 }
@@ -134,6 +136,7 @@ struct BenchOpts {
 /// Random odd moduli and `steps`-bit exponents, one warm-up `run(16)`, then one timed `run(steps)`.
 fn bench<B: Backend>(make: impl Fn() -> B, o: &BenchOpts, run: impl Fn(&mut ModBatch<B>, usize)) -> Result<()> {
     ensure!(o.bits >= 2 && o.slots > 0 && o.steps > 0, "bits ≥ 2, slots > 0 and steps > 0 required");
+    ensure!(o.base >= 2, "--base must be >= 2");
     let mut rng = RandState::new();
     let moduli: Vec<Integer> = (0..o.slots)
         .map(|_| {
@@ -150,7 +153,7 @@ fn bench<B: Backend>(make: impl Fn() -> B, o: &BenchOpts, run: impl Fn(&mut ModB
             e
         })
         .collect();
-    let mut batch = ModBatch::new(make(), &moduli, 3)?;
+    let mut batch = ModBatch::new(make(), &moduli, o.base)?;
     arm(&mut batch, &exps);
     run(&mut batch, 16);
     arm(&mut batch, &exps);
@@ -178,13 +181,153 @@ fn bench<B: Backend>(make: impl Fn() -> B, o: &BenchOpts, run: impl Fn(&mut ModB
     Ok(())
 }
 
-/// Fermat base 3 on T(index).
-fn prp<B: Backend>(make: impl Fn() -> B, index: usize) -> Result<()> {
-    let t = tribonacci(index);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CliSeq {
+    Tribonacci,
+    Fibonacci,
+    Lucas,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CliEngine {
+    Auto,
+    Montgomery,
+    Lbsf,
+}
+
+fn parse_seq(s: Option<&str>) -> Result<CliSeq> {
+    match s.unwrap_or("tribonacci") {
+        "tribonacci" | "trib" => Ok(CliSeq::Tribonacci),
+        "fibonacci" | "fib" => Ok(CliSeq::Fibonacci),
+        "lucas" | "luc" => Ok(CliSeq::Lucas),
+        other => bail!("unknown --seq `{other}`; expected tribonacci, fibonacci, or lucas"),
+    }
+}
+
+fn parse_engine(s: Option<&str>) -> Result<CliEngine> {
+    match s.unwrap_or("auto") {
+        "auto" => Ok(CliEngine::Auto),
+        "montgomery" | "mont" => Ok(CliEngine::Montgomery),
+        "lbsf" => Ok(CliEngine::Lbsf),
+        other => bail!("unknown --engine `{other}`; expected auto, montgomery, or lbsf"),
+    }
+}
+
+fn parse_gl(s: Option<&str>) -> Result<Option<GerbiczLi>> {
+    let Some(raw) = s else { return Ok(None) };
+    let parts: Vec<&str> = raw.split(',').collect();
+    ensure!(parts.len() == 2, "--gerbicz-li expects `L,B` (e.g. `1000,200`)");
+    let block_steps: usize = parts[0].parse().with_context(|| format!("invalid L in --gerbicz-li `{raw}`"))?;
+    let blocks_per_check: usize = parts[1].parse().with_context(|| format!("invalid B in --gerbicz-li `{raw}`"))?;
+    ensure!(block_steps > 0 && blocks_per_check >= 1, "--gerbicz-li requires L > 0 and B >= 1");
+    Ok(Some(GerbiczLi { block_steps, blocks_per_check, max_retries: 3 }))
+}
+
+/// Fermat or Strong Miller–Rabin PRP test on T(index), F(index), or L(index).
+fn prp_mont<B: Backend>(make: impl Fn() -> B, seq: CliSeq, index: usize, base: u32, strong: bool, gl: Option<GerbiczLi>) -> Result<()> {
+    let (label, n) = match seq {
+        CliSeq::Tribonacci => ("T", tribonacci(index)),
+        CliSeq::Fibonacci => ("F", fibonacci(u32::try_from(index).context("index fits u32")?)),
+        CliSeq::Lucas => ("L", lucas(u32::try_from(index).context("index fits u32")?)),
+    };
     let start = Instant::now();
-    let got = fermat(make(), &[t.clone()], 3, 1 << 16)?;
-    println!("T({index}) bits={} prp={} seconds={:.3}", t.significant_bits(), got[0], start.elapsed().as_secs_f64());
+    if strong || gl.is_some() {
+        let got = strong_prp(make(), &[n.clone()], base, 1 << 16, gl)?;
+        let r = &got[0];
+        println!(
+            "{label}({index}) engine=montgomery base={base} strong=true bits={} prp={} v2={} gl_checks={} gl_retries={} seconds={:.3}",
+            n.significant_bits(),
+            r.is_prp,
+            r.v2,
+            r.gl_checks,
+            r.gl_retries,
+            start.elapsed().as_secs_f64()
+        );
+    } else {
+        let got = fermat(make(), &[n.clone()], base, 1 << 16)?;
+        println!("{label}({index}) bits={} prp={} seconds={:.3}", n.significant_bits(), got[0], start.elapsed().as_secs_f64());
+    }
     Ok(())
+}
+
+fn run_prp(args: &Args) -> Result<()> {
+    let backend = args.get("backend").context("missing --backend")?;
+    let index = args.num("index")?;
+    let seq = parse_seq(args.get("seq"))?;
+    let engine = parse_engine(args.get("engine"))?;
+    let strong = args.flag("strong");
+    let gl = parse_gl(args.get("gerbicz-li"))?;
+    let base_opt: Option<u32> = args.get("base").map(|_| args.num::<usize>("base")).transpose()?.map(|b| b as u32);
+
+    if seq == CliSeq::Tribonacci && engine == CliEngine::Lbsf {
+        bail!("Tribonacci T(n) is an order-3 recurrence with no 2-term half-sample fold; use --engine montgomery");
+    }
+
+    #[allow(unused_variables)]
+    let p32 = u32::try_from(index).ok();
+    let use_lbsf = match engine {
+        CliEngine::Montgomery => false,
+        CliEngine::Lbsf => {
+            #[cfg(not(feature = "lbsf"))]
+            {
+                bail!("--engine lbsf requires rebuilding montmul with `--features lbsf`");
+            }
+            #[cfg(feature = "lbsf")]
+            {
+                ensure!(backend == "cpu" || backend == "gpu", "--engine lbsf supports --backend cpu or gpu (got {backend})");
+                true
+            }
+        }
+        CliEngine::Auto => {
+            #[cfg(feature = "lbsf")]
+            {
+                seq != CliSeq::Tribonacci
+                    && backend != "gmp"
+                    && p32.is_some_and(|p| p >= 5 && (p & 1) == 1)
+            }
+            #[cfg(not(feature = "lbsf"))]
+            {
+                false
+            }
+        }
+    };
+
+    if use_lbsf {
+        #[cfg(feature = "lbsf")]
+        {
+            use montmul::lbsf::{LbsfOptions, SequenceModulus, run_prp_cpu};
+            let p = p32.context("LBSF index fits u32")?;
+            let smod = match seq {
+                CliSeq::Fibonacci => SequenceModulus::Fibonacci(p),
+                CliSeq::Lucas => SequenceModulus::Lucas(p),
+                CliSeq::Tribonacci => unreachable!(),
+            };
+            let base = base_opt.unwrap_or(2);
+            let opts = LbsfOptions {
+                base,
+                gerbicz_li: gl,
+                ..Default::default()
+            };
+            let rep = match backend {
+                "cpu" => run_prp_cpu(smod, &opts)?,
+                #[cfg(feature = "gpu")]
+                "gpu" => montmul::lbsf::run_prp_gpu(Gpu::new()?, smod, &opts)?,
+                other => bail!("--engine lbsf does not support backend `{other}`"),
+            };
+            let label = if seq == CliSeq::Lucas { "L" } else { "F" };
+            let bits = smod.modulus().significant_bits();
+            println!(
+                "{label}({index}) engine=lbsf ring={:?} base={base} strong={} bits={bits} prp={} v2={} gl_checks={} gl_retries={} seconds={:.3}",
+                rep.params.ring, opts.strong_mr, rep.is_prp, rep.v2, rep.gl_checks, rep.gl_retries, rep.elapsed_secs
+            );
+            return Ok(());
+        }
+        #[cfg(not(feature = "lbsf"))]
+        unreachable!();
+    }
+
+    let base = base_opt.unwrap_or(3);
+    with_backend!(backend, prp_mont(seq, index, base, strong, gl))
 }
 
 /// The standard score at `slots`, or at the best of `candidates` when `slots` is `None`.
@@ -248,6 +391,15 @@ fn run_score(args: &Args) -> Result<()> {
     let backend = args.get("backend").context("missing --backend")?;
     let slots = args.get("slots").map(|_| args.num("slots")).transpose()?;
     let label = args.get("label").unwrap_or("");
+    let ring = match args.get("ring").unwrap_or("auto") {
+        "auto" | "m31m61" => Ring::Auto,
+        other => bail!("generic `score` only supports `Ring::M31M61`; `{other}` belongs to `montmul::lbsf` (--features lbsf)"),
+    };
+    let radix = match args.get("radix").unwrap_or("auto") {
+        "auto" | "pow2" => RadixGrid::PowerOfTwo,
+        other => bail!("generic `score` only supports power-of-two radix grids; `{other}` belongs to `montmul::lbsf` (--features lbsf)"),
+    };
+    let _ = (ring, radix);
     ensure!(backend == "gpu" || !args.flag("ncu"), "--ncu needs the gpu backend");
     let cands = if slots.is_none() { candidates(backend)? } else { vec![] };
     #[allow(unused_mut)]
@@ -305,12 +457,14 @@ fn main() -> Result<()> {
     match cmd.as_str() {
         "bench" => {
             let backend = args.get("backend").context("missing --backend")?;
+            let base = args.get("base").map(|_| args.num::<usize>("base")).transpose()?.unwrap_or(3) as u32;
             let o = BenchOpts {
                 backend: backend.to_string(),
                 device: device(backend, !args.flag("bare"))?,
                 bits: args.num("bits")?,
                 slots: args.num("slots")?,
                 steps: args.num("steps")?,
+                base,
                 bare: args.flag("bare"),
                 csv: args.get("csv").map(PathBuf::from),
             };
@@ -328,7 +482,7 @@ fn main() -> Result<()> {
                 _ => with_backend!(backend, bench(&o, |b, k| b.run(k))),
             }
         }
-        "prp" => with_backend!(args.get("backend").context("missing --backend")?, prp(args.num("index")?)),
+        "prp" => run_prp(&args),
         "score" => run_score(&args),
         // Internal: one 16-step launch of the score workload, profiled by `score --ncu`.
         #[cfg(feature = "gpu")]
