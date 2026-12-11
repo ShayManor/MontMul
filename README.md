@@ -79,13 +79,35 @@ The Rust crate lives in `montmul/` and has three backends behind one host API, `
 
 **Known limitations.**
 
-- Transform lengths are powers of two only (2^3 to 2^24).
+- Transform lengths are powers of two only (2^3 to 2^24) for generic `ModBatch` (mixed-radix `r · 2^m` grids are available only for 2nd-order Lucas sequences under `--features lbsf`).
 - Both GPUs allow at most 101,376 B of dynamic shared memory per block, so L ≥ 16,384 runs in global mode.
 - One step of one slot is never split across launches, so a single launch can exceed 200 ms at L ≥ 2^21.
 
+## v0.2 Features: Strong Miller–Rabin, Gerbicz–Li & Optional LBSF
+
+`montmul` v0.2 separates **always-on generic odd-modulus improvements** from **special-form algorithms**:
+
+| Feature / API | Generality | NTTs / bit | Activation |
+|-|-|-|-|
+| `ModBatch`, `fermat`, `strong_prp`, `GerbiczLi` | **Any odd modulus `N > 1`** (incl. Tribonacci `T(n)`) | 5 | Default (CPU `Cpu`/`Gmp`, GPU `--features gpu`) |
+| `montmul::lbsf` (`LbsfCpu`, `LbsfGpu`) | **2nd-order Lucas sequences only** (`F_p`, `L_p`, odd `p >= 5`) | 2 | Opt-in Cargo feature `--features lbsf` (pure `cuda-oxide` PTX for GPU) |
+
+### CLI Examples
+
+```bash
+# Generic Montgomery Strong Miller–Rabin with Gerbicz–Li checking (L=1000, B=200)
+cargo run --release -- prp --index 1953 --seq tribonacci --engine montgomery --strong --gerbicz-li 1000,200 --backend cpu
+
+# Special-form 2-NTT Half-Sample LBSF for Fibonacci or Lucas (opt-in `--features lbsf`)
+cargo run --release --features lbsf -- prp --index 569 --seq fibonacci --engine lbsf --strong --backend cpu
+cargo run --release --features lbsf -- prp --index 353 --seq lucas --engine lbsf --strong --backend cpu
+```
+
+> **PTX note (`gpu` + `lbsf`):** The pure `cuda-oxide` `4×31 Shoup` LBSF kernels live in `montmul/kernels/src/lbsf.rs` and are compiled into `montmul_kernels.ptx` automatically when building with `--features gpu,lbsf` on a Linux CUDA 13 + LLVM 21 + `cargo-oxide` host (or refresh `montmul/ptx/montmul_kernels.ptx` before shipping).
+
 ## Building and testing
 
-From crates.io, `cargo add montmul` adds the CPU backends and `cargo add montmul --features gpu` the GPU ones. In a checkout, all commands run in `montmul/`. Without a GPU (macOS or Linux), the crate builds on stable Rust 1.88 or later with `cargo build --release`. The GPU build (`cargo build --release --features gpu`) needs Linux, a driver of version 580 or later and CUDA 13; rebuilding the kernels in a checkout also needs LLVM 21, Rust 1.99.1 and `cargo-oxide`.
+From crates.io, `cargo add montmul` adds the CPU backends, `cargo add montmul --features gpu` adds the CUDA backend, and `--features lbsf` opts into the 2-NTT Half-Sample LBSF engine. In a checkout, all commands run in `montmul/`. Without a GPU (macOS or Linux), the crate builds on stable Rust 1.88 or later with `cargo build --release` (or `--features lbsf`). The GPU build (`cargo build --release --features gpu[,lbsf]`) needs Linux, a driver of version 580 or later and CUDA 13; rebuilding the kernels in a checkout also needs LLVM 21, Rust 1.99.1 and `cargo-oxide`.
 
 | hardware | backend |
 |-|-|
