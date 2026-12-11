@@ -372,3 +372,24 @@ fn multi_carry_overflow_names_the_global_slot() {
     // Slot 1 is slot 0 of shard 1.
     carry_overflow(|| Multi::new(vec![gpu(), gpu()]), 1000);
 }
+
+#[test]
+fn wide_limbs_12m_to_14m_match_powmod() {
+    let _g = shared();
+    for bits in [8_500_000u32, 9_025_000, 9_720_000] {
+        let mut rng = RandState::new();
+        rng.seed(&Integer::from(bits));
+        let moduli: Vec<Integer> = (0..2).map(|_| rand_odd(&mut rng, bits)).collect();
+        let mut batch = ModBatch::new(gpu(), &moduli, 3).unwrap();
+        assert_eq!(batch.params().len, 524_288, "bits {bits} should stay in L=524288");
+        let e = Integer::from(0xdead_beef_cafe_babau64);
+        for i in 0..2 {
+            batch.load(i, &Integer::from(1));
+            batch.set_exponent(i, &e);
+        }
+        batch.run(64);
+        for (i, n) in moduli.iter().enumerate() {
+            assert_eq!(batch.read(i), Integer::from(3).pow_mod(&e, n).unwrap(), "bits {bits} slot {i}");
+        }
+    }
+}

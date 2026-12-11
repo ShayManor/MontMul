@@ -9,6 +9,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=MONTMUL_USE_PREBUILT_PTX");
     if std::env::var_os("CARGO_FEATURE_GPU").is_none() {
         return;
     }
@@ -17,7 +18,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let ptx = out.join("montmul_kernels.ptx");
     println!("cargo:rerun-if-changed={}", shipped.display());
-    if !kernels.join("Cargo.toml").exists() {
+    if std::env::var_os("MONTMUL_USE_PREBUILT_PTX").is_some() || !kernels.join("Cargo.toml").exists() {
         std::fs::copy(&shipped, &ptx).unwrap_or_else(|e| panic!("cannot copy {}: {e}", shipped.display()));
         return;
     }

@@ -8,6 +8,36 @@
 //!
 //! `Backend` adds the fused modular step that `ModBatch` drives.
 
+/// Transform arithmetic ring selector.
+///
+/// Generic odd-modulus Montgomery [`crate::ModBatch`] supports [`Ring::M31M61`] (and [`Ring::Auto`],
+/// which resolves to `M31M61` for generic Montgomery). The `Shoup3x31`, `Shoup4x31`, and
+/// `Mont4x32` variants apply to dense/high-`w` workloads such as `montmul::lbsf` (`--features lbsf`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ring {
+    #[default]
+    Auto,
+    /// `GF(M31²) × GF(M61²)` (`Q ≈ 2^92`, `24 B` per complex element; generic default).
+    M31M61,
+    /// `3 × 31`-bit Shoup norm-1 primes (`Q ≈ 2^91.3`; `w <= 52` up to `K = 245,760`, `w <= 48` above).
+    Shoup3x31,
+    /// `4 × 31`-bit Shoup norm-1 primes (`Q ≈ 2^122.8`; `w = 76` for `K <= 163,840`, `w = 72` above).
+    Shoup4x31,
+    /// `4 × 32`-bit Montgomery primes (`Q ≈ 2^126.5`; largest `Q/2` headroom).
+    Mont4x32,
+}
+
+/// Transform-length grid selector.
+///
+/// Power-of-two lengths `2^m` are supported by every backend. Dense mixed-radix
+/// `{1, 3, 5, 7, 9, 15, 21} · 2^m` lengths cut padding waste from ~33% to ~6% on `lbsf`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RadixGrid {
+    #[default]
+    PowerOfTwo,
+    MixedRadix,
+}
+
 pub trait Limits {
     /// Product of the transform moduli; convolution coefficients must stay below it.
     fn coefficient_bound(&self) -> u128;
@@ -51,8 +81,10 @@ pub struct BatchSetup<'a> {
     pub k: usize,
     /// Transform length L.
     pub len: usize,
+    /// Limb width w in bits (32..=38).
+    pub w: u32,
     pub base: u32,
-    /// Per slot: N, N′ = −N⁻¹ mod R and 2N, each as k little-endian 32-bit limbs.
+    /// Per slot: N, N′ = −N⁻¹ mod R and 2N, each as k little-endian limbs (k u32 words when w = 32, 2k u32 words when w > 32).
     pub n: &'a [Vec<u32>],
     pub nprime: &'a [Vec<u32>],
     pub two_n: &'a [Vec<u32>],

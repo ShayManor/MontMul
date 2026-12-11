@@ -3,7 +3,7 @@
 //! independent, so only `mul` across shards needs the host: it reads both operands, multiplies
 //! with `rug` and loads the result.
 
-use crate::batch::{W, from_limbs, to_limbs};
+use crate::batch::{from_limbs_w, to_limbs_w};
 use crate::transform::{Backend, BatchSetup, Limits};
 use rug::Integer;
 use std::ops::Range;
@@ -71,6 +71,7 @@ pub struct MultiState<S> {
     /// First slot of each shard.
     starts: Vec<usize>,
     k: usize,
+    w: u32,
     /// N per slot, for `mul` across shards.
     n: Vec<Integer>,
 }
@@ -110,6 +111,7 @@ where
             let setup = BatchSetup {
                 k: st.k,
                 len: st.len,
+                w: st.w,
                 base: st.base,
                 n: &st.n[r.clone()],
                 nprime: &st.nprime[r.clone()],
@@ -118,7 +120,7 @@ where
             self.parts[p].create(&setup)
         });
         let shards = shards.into_iter().collect::<anyhow::Result<_>>()?;
-        Ok(MultiState { shards, starts, k: st.k, n: st.n.iter().map(|l| from_limbs(l)).collect() })
+        Ok(MultiState { shards, starts, k: st.k, w: st.w, n: st.n.iter().map(|l| from_limbs_w(l, st.w)).collect() })
     }
     fn load(&self, st: &mut Self::State, i: usize, limbs: &[u32]) {
         let (s, j) = st.locate(i);
@@ -141,9 +143,9 @@ where
             return on_shard(so, st.starts[so], || self.parts[so].mul(shard, o, ja, jb));
         }
         let n = &st.n[out];
-        let rinv = (Integer::from(1) << (st.k as u32 * W)).invert(n).unwrap();
-        let x = (from_limbs(&self.read(st, a)) * from_limbs(&self.read(st, b)) * rinv).modulo(n);
-        self.load(st, out, &to_limbs(&x, st.k));
+        let rinv = (Integer::from(1) << (st.k as u32 * st.w)).invert(n).unwrap();
+        let x = (from_limbs_w(&self.read(st, a), st.w) * from_limbs_w(&self.read(st, b), st.w) * rinv).modulo(n);
+        self.load(st, out, &to_limbs_w(&x, st.k, st.w));
     }
     fn read(&self, st: &Self::State, i: usize) -> Vec<u32> {
         let (s, j) = st.locate(i);

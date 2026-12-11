@@ -13,12 +13,23 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// PTX of the `montmul-kernels` crate, compiled by `build.rs`.
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/montmul_kernels.ptx"));
-const KERNELS: [&str; 9] =
-    ["t_forward", "t_inverse", "t_pointwise", "t_load_forward", "run_steps", "run_steps_global", "run_bare", "run_bare_global", "mul_slots"];
+const KERNELS: [&str; 11] = [
+    "t_forward",
+    "t_inverse",
+    "t_pointwise",
+    "t_load_forward",
+    "run_steps",
+    "run_steps_nowrap",
+    "run_steps_global",
+    "run_steps_global_nowrap",
+    "run_bare",
+    "run_bare_global",
+    "mul_slots",
+];
 /// Dynamic shared memory a launch may use without the per-function opt-in.
 const SMEM_DEFAULT: u32 = 48 * 1024;
 
@@ -29,10 +40,11 @@ unsafe impl DeviceRepr for F2 {}
 unsafe impl ValidAsZeroBits for F2 {}
 
 /// Device memory holding `len()` values of `T`.
-pub struct DevBuf<T>(CudaSlice<T>);
+pub struct DevBuf<T>(pub(crate) CudaSlice<T>);
 
 impl<T> DevBuf<T> {
-    fn len(&self) -> usize {
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
 }
@@ -113,15 +125,23 @@ struct Slots {
     nbits: u64,
     pos: u64,
     err: u64,
+    sync: u64,
     k: u32,
     ew: u32,
     base: u32,
+    end_slot: u32,
+    team_size: u32,
+    _pad: u32,
 }
 
 // SAFETY: `repr(C)` integers, passed by value.
 unsafe impl DeviceRepr for Slots {}
 
-const _: () = assert!(size_of::<Slots>() == 120 && align_of::<Slots>() == 8);
+const _: () = assert!(size_of::<Slots>() == 136 && align_of::<Slots>() == 8);
+
+/// Words of global team-sync & carry scratch per team (2 + 256 * 5 = 1,282, aligned to 1,284).
+const TEAM_SYNC_WORDS: usize = 1284;
+const MAX_TEAMS: usize = 256;
 
 /// Per-slot state of one batch (spec section 6), structure of arrays over slots, plus the two
 /// vectors `mul_slots` works in. Sizes are fixed at allocation, which keeps the launch methods
@@ -130,6 +150,7 @@ pub struct SlotBufs {
     slots: usize,
     k: usize,
     n: usize,
+    w: u32,
     /// Per-slot work vectors exist (global mode).
     global: bool,
     x: DevBuf<u32>,
@@ -145,14 +166,22 @@ pub struct SlotBufs {
     nbits: DevBuf<u32>,
     pos: DevBuf<u32>,
     err: DevBuf<u32>,
+    sync: DevBuf<u32>,
 }
 
 impl SlotBufs {
     /// Device bytes that `Device::alloc_slots` takes for these sizes, before exponents.
-    pub fn bytes(slots: usize, k: usize, n: usize, global: bool) -> usize {
-        let per_slot = 4 * k + 2 * 8 * n + 2 * 24 * n + if global { 24 * n } else { 0 } + 3 * 4;
+    pub fn bytes(slots: usize, k: usize, n: usize, w: u32, global: bool) -> usize {
+        let step = if w > 32 { 2 } else { 1 };
+        let per_slot = step * (4 * k + 2 * 8 * n) + 2 * 24 * n + if global { 24 * n } else { 0 } + 3 * 4;
         slots * per_slot + 2 * 24 * n
     }
+}
+
+fn device_lock(ordinal: usize) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<usize, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().unwrap_or_else(|e| e.into_inner()).entry(ordinal).or_default().clone()
 }
 
 pub struct Device {
@@ -160,6 +189,7 @@ pub struct Device {
     stream: Arc<CudaStream>,
     _module: Arc<CudaModule>,
     functions: HashMap<&'static str, CudaFunction>,
+    lock: Arc<Mutex<()>>,
 }
 
 impl Device {
@@ -171,7 +201,8 @@ impl Device {
         for name in KERNELS {
             functions.insert(name, module.load_function(name)?);
         }
-        Ok(Device { ctx, stream, _module: module, functions })
+        let lock = device_lock(ordinal);
+        Ok(Device { ctx, stream, _module: module, functions, lock })
     }
 
     /// Number of visible CUDA devices.
@@ -197,6 +228,25 @@ impl Device {
     pub fn sm_count(&self) -> usize {
         let v = self.ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
         v.unwrap_or_else(|e| panic!("device attribute: {e}")) as usize
+    }
+
+    pub fn l2_cache_bytes(&self) -> usize {
+        self.ctx
+            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+            .ok()
+            .filter(|&v| v > 0)
+            .map_or(48 << 20, |v| v as usize)
+    }
+
+    /// Loads a kernel function on demand (used by optional features such as `lbsf` whose kernels
+    /// may require rebuilding `ptx/montmul_kernels.ptx` on a CUDA 13 + `cargo-oxide` host).
+    #[allow(dead_code)]
+    pub(crate) fn optional_function(&self, name: &str) -> anyhow::Result<CudaFunction> {
+        self._module.load_function(name).map_err(|e| {
+            anyhow::anyhow!(
+                "kernel `{name}` not found in embedded PTX ({e}); rebuild `montmul/ptx/montmul_kernels.ptx` with `cargo build --release --features gpu,lbsf` on a CUDA 13 + cargo-oxide host"
+            )
+        })
     }
 
     pub fn upload<T: DeviceRepr>(&self, host: &[T]) -> DevBuf<T> {
@@ -236,29 +286,56 @@ impl Device {
         DeviceHalf { arg: HalfTab { tab: tab.tab }, _tab: tab }
     }
 
-    fn ptr<T>(&self, d: &DevBuf<T>) -> u64 {
+    #[allow(dead_code)]
+    pub(crate) fn stream(&self) -> &Arc<CudaStream> {
+        &self.stream
+    }
+
+    pub(crate) fn ptr<T>(&self, d: &DevBuf<T>) -> u64 {
         d.0.device_ptr(&self.stream).0
     }
 
     /// Copies `host` over all of `d`.
-    fn write<T: DeviceRepr>(&self, d: &mut DevBuf<T>, host: &[T]) {
+    pub(crate) fn write<T: DeviceRepr>(&self, d: &mut DevBuf<T>, host: &[T]) {
         assert_eq!(d.len(), host.len());
         self.stream.memcpy_htod(host, &mut d.0).unwrap_or_else(|e| panic!("upload: {e}"));
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn copy_dtod<T: DeviceRepr>(&self, src: &DevBuf<T>, dst: &mut DevBuf<T>) {
+        assert_eq!(src.len(), dst.len());
+        self.stream.memcpy_dtod(&src.0, &mut dst.0).unwrap_or_else(|e| panic!("dtod: {e}"));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn sync(&self) {
+        self.stream.synchronize().unwrap_or_else(|e| panic!("stream sync: {e}"));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_func_smem(&self, f: &CudaFunction, smem: u32) -> anyhow::Result<()> {
+        if smem > SMEM_DEFAULT {
+            let attr = CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+            f.set_attribute(attr, smem as i32)?;
+        }
+        Ok(())
+    }
+
     /// Zeroed state for `slots` slots of k limbs at complex length n (k ≤ n), with per-slot
     /// work vectors when `global`.
-    pub fn alloc_slots(&self, slots: usize, k: usize, n: usize, global: bool) -> SlotBufs {
+    pub fn alloc_slots(&self, slots: usize, k: usize, n: usize, w: u32, global: bool) -> SlotBufs {
         assert!(slots > 0 && k > 0 && k <= n);
+        let step = if w > 32 { 2 } else { 1 };
         let pair = |len: usize| (self.zeros(len), self.zeros(len));
         SlotBufs {
             slots,
             k,
             n,
+            w,
             global,
-            x: self.zeros(slots * k),
-            lim_t: self.zeros(slots * 2 * n),
-            lim_s: self.zeros(slots * 2 * n),
+            x: self.zeros(slots * k * step),
+            lim_t: self.zeros(slots * 2 * n * step),
+            lim_s: self.zeros(slots * 2 * n * step),
             nhat: pair(slots * n),
             nphat: pair(slots * n),
             work: pair(if global { slots * n } else { 1 }),
@@ -269,6 +346,7 @@ impl Device {
             nbits: self.zeros(slots),
             pos: self.zeros(slots),
             err: self.zeros(slots),
+            sync: self.zeros(if global { MAX_TEAMS * TEAM_SYNC_WORDS } else { 1 }),
         }
     }
 
@@ -287,9 +365,9 @@ impl Device {
     ) {
         assert!(t.n() == b.n && vs.end <= b.slots);
         if with_nhat {
-            self.t_load_forward(t, n, b.k, (&mut b.nhat.0, &mut b.nhat.1), vs.clone(), threads);
+            self.t_load_forward_w(t, n, b.k, b.w, (&mut b.nhat.0, &mut b.nhat.1), vs.clone(), threads);
         }
-        self.t_load_forward(t, nprime, b.k, (&mut b.nphat.0, &mut b.nphat.1), vs, threads);
+        self.t_load_forward_w(t, nprime, b.k, b.w, (&mut b.nphat.0, &mut b.nphat.1), vs, threads);
     }
 
     /// Overwrites N̂ with the wraparound path's factors, 2h = n elements per slot (`half_factors_of`).
@@ -326,7 +404,7 @@ impl Device {
         self.write(&mut b.err, &vec![0; b.slots]);
     }
 
-    fn slots_arg(&self, b: &SlotBufs, base: u32) -> Slots {
+    fn slots_arg(&self, b: &SlotBufs, base: u32, end_slot: u32, team_size: u32) -> Slots {
         Slots {
             x: self.ptr(&b.x),
             lim_t: self.ptr(&b.lim_t),
@@ -341,15 +419,20 @@ impl Device {
             nbits: self.ptr(&b.nbits),
             pos: self.ptr(&b.pos),
             err: self.ptr(&b.err),
+            sync: self.ptr(&b.sync),
             k: b.k as u32,
             ew: b.ew as u32,
             base,
+            end_slot,
+            team_size,
+            _pad: 0,
         }
     }
 
     /// Up to `bits` steps on slots `vs` (kernel `run_steps`, or `run_bare` for step 1 alone;
     /// their `_global` variants in global mode),
-    /// one block of `threads` per slot. In shared mode the vector lives in `smem` bytes of
+    /// one block of `threads` per slot in shared mode, or `num_teams * team_size` cooperative
+    /// blocks in global mode. In shared mode the vector lives in `smem` bytes of
     /// dynamic shared memory; otherwise in the per-slot work vectors. `half` selects the
     /// wraparound path.
     #[allow(clippy::too_many_arguments)]
@@ -365,26 +448,41 @@ impl Device {
         smem: u32,
         shared: bool,
         bare: bool,
+        l2_bytes: usize,
     ) {
         assert!(t.n() == b.n && vs.end <= b.slots);
+        if vs.is_empty() {
+            return;
+        }
         check_threads(threads);
         let scratch = super::plan::scratch_bytes(threads) as usize;
         let need = if shared { 24 * b.n + scratch } else { super::plan::global_smem_bytes(b.n) as usize };
         assert!(smem as usize >= need && (shared || b.global), "{smem} B smem, need {need} (shared {shared})");
         // The global-mode kernels are compiled for at most 512 threads.
         assert!(shared || threads <= 512, "{threads} threads in global mode");
-        let name = match (bare, shared) {
-            (false, true) => "run_steps",
-            (false, false) => "run_steps_global",
-            (true, true) => "run_bare",
-            (true, false) => "run_bare_global",
+        let name = match (bare, shared, half.is_some()) {
+            (false, true, true) => "run_steps",
+            (false, true, false) => "run_steps_nowrap",
+            (false, false, true) => "run_steps_global",
+            (false, false, false) => "run_steps_global_nowrap",
+            (true, true, _) => "run_bare",
+            (true, false, _) => "run_bare_global",
         };
-        let s = self.slots_arg(b, base);
+        let (blocks, team_size) = if shared {
+            (vs.len(), 1u32)
+        } else {
+            let (num_teams, ts) = super::plan::choose_coop_teams_with_l2(b.n, vs.len(), self.sm_count(), l2_bytes);
+            assert!(num_teams <= MAX_TEAMS && ts <= super::plan::MAX_TEAM_SIZE);
+            (num_teams * ts, ts as u32)
+        };
+        let s = self.slots_arg(b, base, vs.end as u32, team_size);
+        let mut tab = t.tab;
+        tab.swz |= (b.w - 32) << 8;
         let ht = half.map_or(HalfTab::default(), |h| h.arg);
         let first = vs.start as u32;
         let mut args = self.stream.launch_builder(&self.functions[name]);
-        args.arg(&t.tab).arg(&ht).arg(&s).arg(&first).arg(&bits);
-        self.launch(name, args, vs.len(), threads, smem);
+        args.arg(&tab).arg(&ht).arg(&s).arg(&first).arg(&bits);
+        self.launch(name, args, blocks, threads, smem);
     }
 
     /// x[out] ← x[a] · x[b] · R⁻¹ with slot `out`'s modulus, one block of `threads`.
@@ -392,11 +490,13 @@ impl Device {
     pub fn mul_slots(&self, t: &DeviceTables, half: Option<&DeviceHalf>, b: &mut SlotBufs, out: usize, a: usize, bb: usize, threads: u32) {
         assert!(t.n() == b.n && out < b.slots && a < b.slots && bb < b.slots);
         check_threads(threads);
-        let s = self.slots_arg(b, 1);
+        let s = self.slots_arg(b, 1, b.slots as u32, 1);
+        let mut tab = t.tab;
+        tab.swz |= (b.w - 32) << 8;
         let ht = half.map_or(HalfTab::default(), |h| h.arg);
         let idx = [out as u32, a as u32, bb as u32];
         let mut args = self.stream.launch_builder(&self.functions["mul_slots"]);
-        args.arg(&t.tab).arg(&ht).arg(&s).arg(&idx[0]).arg(&idx[1]).arg(&idx[2]);
+        args.arg(&tab).arg(&ht).arg(&s).arg(&idx[0]).arg(&idx[1]).arg(&idx[2]);
         args.arg(&mut b.mul_a.0.0).arg(&mut b.mul_a.1.0).arg(&mut b.mul_b.0.0).arg(&mut b.mul_b.1.0);
         self.launch("mul_slots", args, 1, threads, super::plan::scratch_bytes(threads));
     }
@@ -455,11 +555,28 @@ impl Device {
         vs: Range<usize>,
         threads: u32,
     ) {
+        self.t_load_forward_w(t, limbs, k, 32, out, vs, threads);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn t_load_forward_w(
+        &self,
+        t: &DeviceTables,
+        limbs: &DevBuf<u32>,
+        k: usize,
+        w: u32,
+        out: (&mut DevBuf<F1>, &mut DevBuf<F2>),
+        vs: Range<usize>,
+        threads: u32,
+    ) {
         check_vectors(t, vs.end, &[out.0.len(), out.1.len()]);
-        assert!(k <= t.n() && limbs.len() >= k * vs.end, "limb strings {vs:?} of {k}, buffer {}", limbs.len());
+        let step = if w > 32 { 2 } else { 1 };
+        assert!(k <= t.n() && limbs.len() >= k * step * vs.end, "limb strings {vs:?} of {k}, buffer {}", limbs.len());
+        let mut tab = t.tab;
+        tab.swz |= (w - 32) << 8;
         let (k32, first) = (k as u32, vs.start as u32);
         let mut args = self.stream.launch_builder(&self.functions["t_load_forward"]);
-        args.arg(&t.tab).arg(&limbs.0).arg(&k32).arg(&mut out.0.0).arg(&mut out.1.0).arg(&first);
+        args.arg(&tab).arg(&limbs.0).arg(&k32).arg(&mut out.0.0).arg(&mut out.1.0).arg(&first);
         self.launch("t_load_forward", args, vs.len(), threads, 0);
     }
 
@@ -468,6 +585,7 @@ impl Device {
         if blocks == 0 {
             return;
         }
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         if smem > SMEM_DEFAULT {
             let attr = CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
             self.functions[name].set_attribute(attr, smem as i32).unwrap_or_else(|e| panic!("{name}: {smem} B smem: {e}"));

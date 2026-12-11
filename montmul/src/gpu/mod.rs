@@ -7,16 +7,16 @@
 pub mod plan;
 
 #[cfg(feature = "gpu")]
-mod device;
+pub(crate) mod device;
 #[cfg(feature = "gpu")]
 pub use device::DevBuf;
 
 #[cfg(feature = "gpu")]
 use {
-    crate::cpu::{Cpu, CpuBuf, Half, half_factors_of},
+    crate::cpu::{Cpu, CpuBuf, Half, half_factors_of_w},
     crate::field::{F1, F2, Q, Tables},
-    crate::transform::{Backend, BatchSetup, Limits, Transform},
-    anyhow::ensure,
+    crate::transform::{Backend, BatchSetup, Limits, RadixGrid, Ring, Transform},
+    anyhow::{bail, ensure},
     device::{Device, DeviceHalf, DeviceTables, SlotBufs},
     plan::{LaunchPlan, Mode},
     rayon::prelude::*,
@@ -25,6 +25,18 @@ use {
     std::time::Instant,
 };
 
+#[cfg(not(feature = "gpu"))]
+use crate::transform::{RadixGrid, Ring};
+
+/// Options for initializing a CUDA [`Gpu`] backend.
+///
+/// # Limitations
+///
+/// Generic `ModBatch<Gpu>` uses the `M31 × M61` Mersenne-weighted right-angle power-of-two
+/// transform (`Ring::M31M61` + `RadixGrid::PowerOfTwo`). Attempting to pass explicit
+/// `Ring::Shoup3x31`, `Ring::Shoup4x31`, or `RadixGrid::MixedRadix` into [`Gpu::with_options`] /
+/// `ModBatch::new` is rejected with a configuration error; enable `--features lbsf` and use
+/// `montmul::lbsf` for special-form 2-NTT Lucas-sequence runs.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuOptions {
     /// CUDA device ordinal.
@@ -36,11 +48,27 @@ pub struct GpuOptions {
     /// Step 3 as a length-L/2 cyclic product with the wraparound correction (spec section 9);
     /// implies k = L/2. Matches `Cpu::with_wraparound(true)` bit for bit. On by default.
     pub wraparound: bool,
+    /// Arithmetic ring for batches created on this device. Generic `ModBatch<Gpu>` supports
+    /// `Ring::Auto` and `Ring::M31M61`; `Ring::Shoup3x31` / `Ring::Shoup4x31` require `--features lbsf`
+    /// via `montmul::lbsf`.
+    pub ring: Ring,
+    /// Transform-length grid (`PowerOfTwo` for generic `ModBatch<Gpu>`; `MixedRadix` requires `montmul::lbsf`).
+    pub radix_grid: RadixGrid,
+    /// Override device L2 budget in bytes when planning global cooperative teams (`None` = auto-query).
+    pub l2_budget_bytes: Option<usize>,
 }
 
 impl Default for GpuOptions {
     fn default() -> Self {
-        GpuOptions { device: 0, force_global: false, max_launch_ms: 200, wraparound: true }
+        GpuOptions {
+            device: 0,
+            force_global: false,
+            max_launch_ms: 200,
+            wraparound: true,
+            ring: Ring::Auto,
+            radix_grid: RadixGrid::PowerOfTwo,
+            l2_budget_bytes: None,
+        }
     }
 }
 
@@ -93,6 +121,15 @@ impl Gpu {
         self.dev.sm_count()
     }
 
+    pub fn l2_cache_bytes(&self) -> usize {
+        self.opts.l2_budget_bytes.unwrap_or_else(|| self.dev.l2_cache_bytes())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn device(&self) -> &Device {
+        &self.dev
+    }
+
     /// Free device memory in bytes.
     pub fn free_memory(&self) -> usize {
         self.dev.free_memory()
@@ -125,23 +162,34 @@ impl Gpu {
             return;
         }
         self.push(st);
-        let (p, budget) = (st.plan, self.opts.max_launch_ms as f64);
+        let (p, budget, l2_bytes) = (st.plan, self.opts.max_launch_ms as f64, self.l2_cache_bytes());
+        let shared = p.mode == Mode::Shared;
         while left > 0 {
+            let act_all = active(st, 0..slots).max(1);
+            let num_teams = if shared {
+                act_all
+            } else {
+                plan::choose_coop_teams_with_l2(st.tab.n(), act_all, self.dev.sm_count(), l2_bytes).0.max(1)
+            };
             let s = match st.ms_per_slot_step[bare as usize] {
-                Some(e) => ((budget / (e * active(st, 0..slots).max(1) as f64)) as usize).clamp(1, left.min(u32::MAX as usize)),
+                Some(e) => ((budget / (e * num_teams as f64)) as usize).clamp(1, left.min(u32::MAX as usize)),
                 None => 1,
             };
             let mut first = 0;
             while first < slots {
                 let r = match st.ms_per_slot_step[bare as usize] {
-                    Some(e) => ((budget / (e * s as f64)) as usize).max(1),
-                    None => 2 * self.dev.sm_count(),
+                    Some(e) if shared => ((budget / (e * s as f64)) as usize).max(1),
+                    Some(e) => {
+                        let rounds = ((budget / (e * s as f64 * num_teams as f64)) as usize).max(1);
+                        rounds * num_teams
+                    }
+                    None if shared => 2 * self.dev.sm_count(),
+                    None => num_teams,
                 };
                 let end = (first + r).min(slots);
                 let busy = active(st, first..end).max(1);
                 let t0 = Instant::now();
-                let shared = p.mode == Mode::Shared;
-                self.dev.run_steps(&st.tab, st.half.as_ref(), &mut st.bufs, first..end, st.base, s as u32, p.threads, p.smem_bytes, shared, bare);
+                self.dev.run_steps(&st.tab, st.half.as_ref(), &mut st.bufs, first..end, st.base, s as u32, p.threads, p.smem_bytes, shared, bare, l2_bytes);
                 let ms = t0.elapsed().as_secs_f64() * 1e3;
                 self.check_err(st, "run");
                 st.ms_per_slot_step[bare as usize] = Some(ms.max(1e-3) / (busy * s) as f64);
@@ -242,6 +290,7 @@ pub struct GpuState {
     half: Option<DeviceHalf>,
     plan: LaunchPlan,
     k: usize,
+    w: u32,
     base: u32,
     bufs: SlotBufs,
     /// x of every slot (k limbs, row-major) while the host copy is current.
@@ -323,17 +372,27 @@ impl Backend for Gpu {
     type State = GpuState;
 
     fn create(&self, st: &BatchSetup) -> anyhow::Result<GpuState> {
-        let (k, n, slots) = (st.k, st.len / 2, st.n.len());
+        if !matches!(self.opts.ring, Ring::Auto | Ring::M31M61) {
+            bail!(
+                "generic ModBatch<Gpu> only supports Ring::Auto / Ring::M31M61 for arbitrary odd moduli; {:?} requires `montmul::lbsf` (`--features lbsf`) on 2nd-order Lucas sequences",
+                self.opts.ring
+            );
+        }
+        if self.opts.radix_grid != RadixGrid::PowerOfTwo {
+            bail!("generic ModBatch<Gpu> currently only supports RadixGrid::PowerOfTwo; MixedRadix is available in `montmul::lbsf` (`--features lbsf`)");
+        }
+        let (k, n, w, slots) = (st.k, st.len / 2, st.w, st.n.len());
+        let step = if w > 32 { 2 } else { 1 };
         let plan = plan::plan(n, self.max_dyn_smem, self.opts.force_global);
         let global = plan.mode == Mode::Global;
         // Slot state, tables (6n elements per field, half that again for the wraparound path),
         // the staged N, N′ limbs, exponents of up to k words per slot (N − 1 for a Fermat test),
         // and a margin for allocation granularity.
-        let need = SlotBufs::bytes(slots, k, n, global) + 216 * n + 8 * slots * k + 4 * slots * k + (64 << 20);
+        let need = SlotBufs::bytes(slots, k, n, w, global) + 216 * n + 8 * step * slots * k + 4 * step * slots * k + (64 << 20);
         let free = self.dev.free_memory();
         ensure!(need <= free, "batch needs {need} bytes, {free} free");
         let tab = self.tables(st.len);
-        let mut bufs = self.dev.alloc_slots(slots, k, n, global);
+        let mut bufs = self.dev.alloc_slots(slots, k, n, w, global);
         let (nl, npl) = (self.dev.upload(&st.n.concat()), self.dev.upload(&st.nprime.concat()));
         let threads = self.threads(st.len);
         let with_nhat = !self.opts.wraparound;
@@ -345,7 +404,7 @@ impl Backend for Gpu {
             let (mut f1, mut f2) = (vec![F1::default(); slots * n], vec![F2::default(); slots * n]);
             let rows = f1.par_chunks_mut(n).zip(f2.par_chunks_mut(n)).zip(st.n.par_iter());
             rows.for_each(|((r1, r2), limbs)| {
-                let (a1, a2) = half_factors_of(limbs, &hf);
+                let (a1, a2) = half_factors_of_w(limbs, &hf, w);
                 r1.copy_from_slice(&a1);
                 r2.copy_from_slice(&a2);
             });
@@ -357,9 +416,10 @@ impl Backend for Gpu {
             half,
             plan,
             k,
+            w,
             base: st.base,
             bufs,
-            host_x: Mutex::new(Some(vec![0; slots * k])),
+            host_x: Mutex::new(Some(vec![0; slots * k * step])),
             device_x_stale: false,
             exps: vec![vec![]; slots],
             nbits: vec![0; slots],
@@ -369,8 +429,8 @@ impl Backend for Gpu {
         })
     }
     fn load(&self, st: &mut GpuState, i: usize, limbs: &[u32]) {
-        let k = st.k;
-        st.host_x(&self.dev).as_mut().unwrap()[i * k..(i + 1) * k].copy_from_slice(limbs);
+        let kw = st.k * if st.w > 32 { 2 } else { 1 };
+        st.host_x(&self.dev).as_mut().unwrap()[i * kw..(i + 1) * kw].copy_from_slice(limbs);
         st.device_x_stale = true;
     }
     fn set_exponent(&self, st: &mut GpuState, i: usize, words: &[u32], nbits: usize) {
@@ -390,7 +450,8 @@ impl Backend for Gpu {
         *st.host_x.get_mut().unwrap() = None;
     }
     fn read(&self, st: &GpuState, i: usize) -> Vec<u32> {
-        st.host_x(&self.dev).as_ref().unwrap()[i * st.k..(i + 1) * st.k].to_vec()
+        let kw = st.k * if st.w > 32 { 2 } else { 1 };
+        st.host_x(&self.dev).as_ref().unwrap()[i * kw..(i + 1) * kw].to_vec()
     }
     fn remaining(&self, st: &GpuState, i: usize) -> usize {
         (st.nbits[i] - st.pos[i]) as usize

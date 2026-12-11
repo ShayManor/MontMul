@@ -1,7 +1,7 @@
 //! GMP backend: the Montgomery step of section 3 on `rug` integers, threaded over slots. It is the
 //! CPU baseline for the score and needs no transform, so every length is exact.
 
-use crate::batch::{from_limbs, to_limbs};
+use crate::batch::{from_limbs_w, to_limbs_w};
 use crate::transform::{Backend, BatchSetup, Limits};
 use rayon::prelude::*;
 use rug::{Assign, Integer};
@@ -62,6 +62,7 @@ impl Slot {
 
 pub struct GmpState {
     k: usize,
+    w: u32,
     base: u32,
     slots: Vec<Slot>,
 }
@@ -72,9 +73,9 @@ impl Backend for Gmp {
     fn create(&self, st: &BatchSetup) -> anyhow::Result<GmpState> {
         let slots = (0..st.n.len())
             .map(|i| Slot {
-                n: from_limbs(&st.n[i]),
-                nprime: from_limbs(&st.nprime[i]),
-                two_n: from_limbs(&st.two_n[i]),
+                n: from_limbs_w(&st.n[i], st.w),
+                nprime: from_limbs_w(&st.nprime[i], st.w),
+                two_n: from_limbs_w(&st.two_n[i], st.w),
                 x: Integer::new(),
                 t: Integer::new(),
                 m: Integer::new(),
@@ -83,10 +84,10 @@ impl Backend for Gmp {
                 pos: 0,
             })
             .collect();
-        Ok(GmpState { k: st.k, base: st.base, slots })
+        Ok(GmpState { k: st.k, w: st.w, base: st.base, slots })
     }
     fn load(&self, st: &mut GmpState, i: usize, limbs: &[u32]) {
-        st.slots[i].x = from_limbs(limbs);
+        st.slots[i].x = from_limbs_w(limbs, st.w);
     }
     fn set_exponent(&self, st: &mut GmpState, i: usize, words: &[u32], nbits: usize) {
         let s = &mut st.slots[i];
@@ -95,7 +96,7 @@ impl Backend for Gmp {
         s.pos = 0;
     }
     fn run(&self, st: &mut GmpState, bits: usize) {
-        let (rbits, base) = (32 * st.k as u32, st.base);
+        let (rbits, base) = (st.w * st.k as u32, st.base);
         st.slots.par_iter_mut().for_each(|s| {
             for _ in 0..bits {
                 if s.pos >= s.nbits {
@@ -111,10 +112,10 @@ impl Backend for Gmp {
         let t = Integer::from(&st.slots[a].x * &st.slots[b].x);
         let s = &mut st.slots[out];
         s.t = t;
-        s.redc(32 * st.k as u32);
+        s.redc(st.w * st.k as u32);
     }
     fn read(&self, st: &GmpState, i: usize) -> Vec<u32> {
-        to_limbs(&st.slots[i].x, st.k)
+        to_limbs_w(&st.slots[i].x, st.k, st.w)
     }
     fn remaining(&self, st: &GmpState, i: usize) -> usize {
         st.slots[i].nbits - st.slots[i].pos

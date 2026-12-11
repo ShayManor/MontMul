@@ -278,9 +278,43 @@ fn half_factors<F: Conj>(s: &[F], partner: &[usize], w: &Unpack<F>) -> Vec<F> {
 
 /// `half_factors` for the k limbs of N, 2h elements per field.
 #[cfg(feature = "gpu")]
-pub(crate) fn half_factors_of(n: &[u32], hf: &Half) -> (Vec<F1>, Vec<F2>) {
-    let (s1, s2) = half_nhat_of(n, hf);
+pub(crate) fn half_factors_of_w(n: &[u32], hf: &Half, w: u32) -> (Vec<F1>, Vec<F2>) {
+    let h = hf.tab.n;
+    let (mut s1, mut s2) = (vec![F1::default(); h], vec![F2::default(); h]);
+    half_forward_w(n, &mut s1, &mut s2, hf, w);
+    half_nhat(&mut s1, &hf.partner, &hf.w1);
+    half_nhat(&mut s2, &hf.partner, &hf.w2);
     (half_factors(&s1, &hf.partner, &hf.w1), half_factors(&s2, &hf.partner, &hf.w2))
+}
+
+#[cfg(feature = "gpu")]
+fn half_forward_w(c: &[u32], a1: &mut [F1], a2: &mut [F2], hf: &Half, w: u32) {
+    if w <= 32 {
+        return half_forward(c, a1, a2, hf);
+    }
+    let h = hf.tab.n;
+    let limb = |q: usize| (c[2 * q] as u64) | ((c[2 * q + 1] as u64) << 32);
+    let mod_p1 = |d: i64| {
+        let a = d.unsigned_abs();
+        let s = ((a & P1 as u64) + (a >> 31)) as u32;
+        let r = if s >= P1 { s - P1 } else { s };
+        if d >= 0 || r == 0 { r } else { P1 - r }
+    };
+    let mod_p2 = |d: i64| if d >= 0 { d as u64 } else { P2 - d.unsigned_abs() };
+    for j in 0..h {
+        let x0 = limb(2 * j);
+        let x1 = limb(2 * j + 1);
+        let prev = if j > 0 { 2 * j - 1 } else { 2 * h - 1 };
+        let b_prev = limb(prev) >> (w - 1);
+        let b0 = x0 >> (w - 1);
+        let b1 = x1 >> (w - 1);
+        let d0 = (x0 as i64) - ((b0 as i64) << w) + (b_prev as i64);
+        let d1 = (x1 as i64) - ((b1 as i64) << w) + (b0 as i64);
+        a1[j] = F1 { re: mod_p1(d0), im: mod_p1(d1) };
+        a2[j] = F2 { re: mod_p2(d0), im: mod_p2(d1) };
+    }
+    dif(a1, &hf.tab.t1.tw);
+    dif(a2, &hf.tab.t2.tw);
 }
 
 /// Packs k real coefficients as z_j = c_2j + i c_2j+1 and forward-transforms (no weights).
