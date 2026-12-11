@@ -1,0 +1,760 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>How to Find the Next Fibonacci Prime — MontMul</title>
+  <meta name="description" content="The story, economics, and pure-Rust GPU math behind cutting the cost of hunting the next record Fibonacci prime past 2.5 million digits." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #faf8f5;
+      --surface: #ffffff;
+      --surface-warm: #f3efe8;
+      --ink: #1d1b18;
+      --ink-muted: #585249;
+      --accent: #b44b25;
+      --accent-soft: #f6e7df;
+      --teal: #1d6b63;
+      --teal-soft: #e2f0ee;
+      --border: #e5dfd5;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --serif: "Newsreader", Georgia, "Times New Roman", serif;
+      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--serif);
+      font-size: 19px;
+      line-height: 1.72;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+    a:hover { color: #8c3516; }
+
+    .topbar {
+      border-bottom: 1px solid var(--border);
+      background: rgba(250, 248, 245, 0.9);
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+
+    .topbar-inner {
+      max-width: 1020px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      font-family: var(--sans);
+      font-size: 13.5px;
+    }
+
+    .brand {
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+      text-decoration: none;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: inline-block;
+    }
+
+    .nav-links {
+      display: flex;
+      gap: 18px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .nav-links a {
+      color: var(--ink-muted);
+      text-decoration: none;
+      font-weight: 500;
+    }
+    .nav-links a:hover { color: var(--ink); }
+
+    .pill-btn {
+      background: var(--ink);
+      color: #fff !important;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12.5px;
+    }
+    .pill-btn:hover { background: var(--accent); }
+
+    header.hero {
+      max-width: 740px;
+      margin: 64px auto 40px;
+      padding: 0 24px;
+    }
+
+    .kicker {
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--accent);
+      margin-bottom: 12px;
+    }
+
+    h1 {
+      font-family: var(--serif);
+      font-size: clamp(2.15rem, 4.6vw, 3.35rem);
+      line-height: 1.12;
+      font-weight: 500;
+      letter-spacing: -0.02em;
+      margin: 0 0 18px;
+    }
+
+    .subtitle {
+      font-size: 1.25rem;
+      line-height: 1.5;
+      color: var(--ink-muted);
+      margin: 0 0 28px;
+    }
+
+    .stat-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      padding: 18px 0;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      font-family: var(--sans);
+    }
+
+    .stat-item .stat-val {
+      font-size: 1.2rem;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: -0.02em;
+    }
+    .stat-item .stat-lbl {
+      font-size: 12px;
+      color: var(--ink-muted);
+      margin-top: 2px;
+      line-height: 1.35;
+    }
+
+    main { padding-bottom: 84px; }
+
+    .prose {
+      max-width: 740px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    .wide {
+      max-width: 960px;
+      margin: 36px auto;
+      padding: 0 24px;
+    }
+
+    h2 {
+      font-family: var(--serif);
+      font-size: 1.78rem;
+      font-weight: 500;
+      letter-spacing: -0.015em;
+      margin: 54px 0 14px;
+      line-height: 1.25;
+    }
+
+    h3 {
+      font-family: var(--sans);
+      font-size: 1.02rem;
+      font-weight: 600;
+      margin: 28px 0 8px;
+      color: var(--ink);
+    }
+
+    p { margin: 0 0 20px; }
+
+    .callout {
+      background: var(--surface-warm);
+      border-left: 3px solid var(--accent);
+      padding: 18px 22px;
+      border-radius: 0 10px 10px 0;
+      margin: 28px 0;
+      font-size: 0.96rem;
+    }
+    .callout strong { font-family: var(--sans); font-size: 0.88rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--accent); display: block; margin-bottom: 4px; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      box-shadow: 0 6px 24px rgba(29, 27, 24, 0.04);
+    }
+
+    .seq-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 20px 0 24px;
+      font-family: var(--mono);
+      font-size: 13.5px;
+    }
+
+    .chip {
+      padding: 6px 11px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--ink-muted);
+    }
+
+    .chip.prime {
+      background: var(--accent-soft);
+      border-color: #dfbaa9;
+      color: #822f12;
+      font-weight: 600;
+    }
+
+    figure {
+      margin: 0;
+    }
+
+    figure img {
+      width: 100%;
+      height: auto;
+      border-radius: 10px;
+      display: block;
+      border: 1px solid var(--border);
+    }
+
+    figcaption {
+      font-family: var(--sans);
+      font-size: 13px;
+      color: var(--ink-muted);
+      margin-top: 10px;
+      line-height: 1.5;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--sans);
+      font-size: 14px;
+    }
+
+    th, td {
+      padding: 11px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-muted);
+      font-weight: 600;
+    }
+
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    tr.highlight { background: var(--accent-soft); font-weight: 600; }
+
+    .calc-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+      align-items: start;
+      font-family: var(--sans);
+    }
+
+    .control-group { margin-bottom: 18px; }
+    .control-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 13.5px;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+    .control-val { font-family: var(--mono); color: var(--accent); }
+
+    input[type="range"], select {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+
+    select {
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      font-family: var(--sans);
+      font-size: 14px;
+      color: var(--ink);
+    }
+
+    .calc-readout {
+      background: var(--surface-warm);
+      border-radius: 12px;
+      padding: 20px;
+      border: 1px solid var(--border);
+    }
+
+    .big-cost {
+      font-size: 2.3rem;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      color: var(--accent);
+      line-height: 1.1;
+      margin: 6px 0 12px;
+    }
+
+    .mini-stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      font-size: 13px;
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+    }
+
+    .mini-stats div span { display: block; color: var(--ink-muted); font-size: 11.5px; }
+    .mini-stats div strong { font-size: 14px; color: var(--ink); }
+
+    pre {
+      background: #1b1917;
+      color: #f4efe8;
+      padding: 18px 20px;
+      border-radius: 10px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.6;
+      margin: 22px 0;
+    }
+
+    code { font-family: var(--mono); font-size: 0.86em; }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 36px 24px 64px;
+      max-width: 740px;
+      margin: 0 auto;
+      font-family: var(--sans);
+      font-size: 13.5px;
+      color: var(--ink-muted);
+    }
+
+    footer ul { padding-left: 18px; line-height: 1.8; }
+
+    @media (max-width: 740px) {
+      .stat-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .calc-grid { grid-template-columns: 1fr; }
+      body { font-size: 17.5px; }
+    }
+  </style>
+</head>
+<body>
+  <nav class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top"><span class="brand-dot"></span>MontMul</a>
+      <div class="nav-links">
+        <a href="#frontier">The Frontier</a>
+        <a href="#origami">Lucas Folding</a>
+        <a href="#calculator">Cost Calculator</a>
+        <a href="#rust-gpu">Pure Rust on CUDA</a>
+        <a class="pill-btn" href="https://github.com/ShayManor/MontMul">GitHub</a>
+      </div>
+    </div>
+  </nav>
+
+  <header class="hero" id="top">
+    <div class="kicker">Computational Number Theory &amp; GPU Engineering</div>
+    <h1>How to Find the Next Fibonacci Prime</h1>
+    <p class="subtitle">
+      The record Fibonacci number is 2.5 million digits long. Searching for the next one used to take hundreds of thousands of dollars of CPU time—until you notice that Fibonacci numbers fold in half like origami.
+    </p>
+    <div class="stat-strip">
+      <div class="stat-item">
+        <div class="stat-val">2,500,391 digits</div>
+        <div class="stat-lbl">Current record F<sub>11,964,299</sub> (June 2025)</div>
+      </div>
+      <div class="stat-item">
+        <div class="stat-val">5 &rarr; 2 NTTs</div>
+        <div class="stat-lbl">Per squaring step via Lucas folding</div>
+      </div>
+      <div class="stat-item">
+        <div class="stat-val">~$8.7k&ndash;$14.6k</div>
+        <div class="stat-lbl">Est. RTX 5090 budget at $0.466/hr</div>
+      </div>
+      <div class="stat-item">
+        <div class="stat-val">Zero .cu files</div>
+        <div class="stat-lbl">Pure Rust CUDA kernels (cuda-oxide)</div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="prose" id="frontier">
+      <h2>1. Where the Fibonacci primes live</h2>
+      <p>
+        Almost everyone knows the Fibonacci sequence: start with 1 and 1, add the previous two numbers, and keep going forever. Right at the start, prime numbers pop up everywhere you look:
+      </p>
+      <div class="seq-chips" aria-label="First eleven Fibonacci numbers with primes highlighted">
+        <span class="chip">1</span>
+        <span class="chip">1</span>
+        <span class="chip prime">F₃ = 2</span>
+        <span class="chip prime">F₄ = 3</span>
+        <span class="chip prime">F₅ = 5</span>
+        <span class="chip">8</span>
+        <span class="chip prime">F₇ = 13</span>
+        <span class="chip">21</span>
+        <span class="chip">34</span>
+        <span class="chip">55</span>
+        <span class="chip prime">F₁₁ = 89</span>
+        <span class="chip">144</span>
+        <span class="chip prime">F₁₃ = 233</span>
+      </div>
+      <p>
+        Then the gaps turn brutal. A Fibonacci number <em>F<sub>p</sub></em> grows exponentially (~21% more digits every step), and for <em>p &gt; 4</em> it can only be prime if the index <em>p</em> itself is prime. Even among prime indices, Fibonacci primes thin out quickly: the expected number of primes between index <em>p₀</em> and <em>p₁</em> grows only logarithmically, as roughly <code>3.701 &middot; ln(p₁ / p₀)</code>.
+      </p>
+      <p>
+        That creates a strange gap between what we can <em>prove</em> with mathematical certainty and what we can only test as a <em>probable prime</em>:
+      </p>
+      <ul>
+        <li><strong>Largest proven Fibonacci prime:</strong> <em>F<sub>201,107</sub></em> (42,029 digits), formally proved using Elliptic Curve Primality Proving (ECPP) in September 2023.</li>
+        <li><strong>Largest known Fibonacci probable prime:</strong> <strong><em>F<sub>11,964,299</sub></em></strong>, containing <strong>2,500,391 decimal digits</strong> (~8.3 million bits), discovered in June 2025 by <strong>Ryan Propper and Sergey Batalov</strong>.</li>
+      </ul>
+      <p>
+        No one has ever found a Fibonacci probable prime above <em>p</em> = 12,000,000. Reaching even a <strong>50% chance</strong> of finding the next one means sweeping out to <em>p</em> &asymp; 14.47M; expecting <strong>1.0 prime</strong> (63.2% odds) means pushing past <em>p</em> &asymp; 15.72M. That requires running ~85,000 full probable-prime tests on numbers between 8.3 million and 10.9 million bits long.
+      </p>
+
+      <div class="callout">
+        <strong>Why past prime hunts cost so much</strong>
+        Record prime hunting at multi-million-digit scale sits in the hundreds-of-thousands to millions-of-dollars tier of cloud compute. In October 2024, researcher Luke Durant discovered the 41-million-digit Mersenne prime <em>M<sub>136,279,841</sub></em> by coordinating thousands of cloud GPUs across 17 countries at a reported cost of <strong>~$2 million</strong>. Even on much smaller 2.5-million-digit Fibonacci numbers, running 85,000 tests on rented cloud CPUs (our RTX 5090 benchmarks show a single 5090 matches ~416 Apple M5 GMP cores at 100,000 bits) would still burn <strong>hundreds of thousands of dollars</strong> of compute time—unless you change both the hardware and the math.
+      </div>
+    </section>
+
+    <section class="prose" id="origami">
+      <h2>2. Why testing a generic giant number is slow</h2>
+      <p>
+        To check whether an 8.3-million-bit number <em>N</em> is prime, you run a Fermat or Miller&ndash;Rabin test: square a base 8.3 million times modulo <em>N</em>. Each squaring creates a 16.6-million-bit product that must be divided back down to the remainder modulo <em>N</em>.
+      </p>
+      <p>
+        Mersenne prime hunters (who test 2<sup><em>p</em></sup> &minus; 1) get a free lunch: anything that overflows <em>p</em> bits wraps straight around to bit 0 via addition. Fibonacci numbers don't sit next to a power of two, so conventional software uses <strong>Montgomery reduction</strong>. Even with wraparound tricks that eliminate one transform, each modular squaring still pays for <strong>5 giant Number-Theoretic Transforms (NTTs)</strong> per bit: 2 to square, and 3 more to reduce modulo <em>N</em>.
+      </p>
+
+      <h2>3. The trick: folding Fibonacci numbers like origami</h2>
+      <p>
+        A Fibonacci number <em>F<sub>p</sub></em> isn't near a power of two, <em>but it is a linear recurrence</em>. Instead of storing your giant residue in ordinary binary chunks (2<sup><em>w</em></sup>), you can write it in a <strong>half-sample Lucas basis</strong>—powers of the golden ratio sequence spaced by width <em>w</em>.
+      </p>
+      <p>
+        In that basis, the Lucas numbers satisfy a built-in mirror symmetry modulo 5&middot;<em>F<sub>p</sub></em>:
+      </p>
+      <p style="text-align:center; font-family: var(--mono); font-size: 15px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px;">
+        L<sub>m + r</sub> &minus; (&minus;1)<sup>r</sup> L<sub>m &minus; r</sub> &equiv; 0 &nbsp;(mod 5 &middot; F<sub>p</sub>)
+      </p>
+      <p>
+        Plain English: whenever multiplying two half-length numbers produces an upper tail past index <em>m</em>, you don't need a division algorithm or three extra NTTs to reduce it. <strong>You fold the upper half directly back onto the lower half</strong> in a single linear pass of small integer weights and 3 local carry sweeps. Montgomery reduction vanishes completely.
+      </p>
+    </section>
+
+    <section class="wide">
+      <div class="card">
+        <svg viewBox="0 0 880 310" width="100%" height="auto" role="img" aria-labelledby="svg-title svg-desc">
+          <title id="svg-title">5-NTT Montgomery vs 2-NTT Half-Sample Lucas Folding</title>
+          <desc id="svg-desc">Diagram comparing 5 transforms per bit in generic Montgomery squaring against 2 transforms per bit in Half-Sample Lucas Folding.</desc>
+          <defs>
+            <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#70685f" />
+            </marker>
+            <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#b44b25" />
+            </marker>
+          </defs>
+
+          <!-- Top Row: Generic Montgomery -->
+          <text x="20" y="34" font-family="Inter, sans-serif" font-size="13" font-weight="700" fill="#585249">GENERIC ODD MODULUS (MONTGOMERY REDUCTION) &mdash; 5 TRANSFORMS / BIT</text>
+          <rect x="20" y="50" width="128" height="48" rx="8" fill="#f3efe8" stroke="#d9d1c5" />
+          <text x="84" y="72" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#1d1b18">1. Forward NTT</text>
+          <text x="84" y="88" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" fill="#585249">base-2^w limbs</text>
+          <line x1="148" y1="74" x2="176" y2="74" stroke="#70685f" stroke-width="1.8" marker-end="url(#arrow-muted)" />
+
+          <rect x="180" y="50" width="136" height="48" rx="8" fill="#f3efe8" stroke="#d9d1c5" />
+          <text x="248" y="72" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#1d1b18">2. Sq + Inverse NTT</text>
+          <text x="248" y="88" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" fill="#585249">T = x^2 mod X^L+1</text>
+          <line x1="316" y1="74" x2="344" y2="74" stroke="#70685f" stroke-width="1.8" marker-end="url(#arrow-muted)" />
+
+          <rect x="348" y="50" width="152" height="48" rx="8" fill="#f3efe8" stroke="#d9d1c5" />
+          <text x="424" y="72" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#1d1b18">3. Fwd + Inv NTT</text>
+          <text x="424" y="88" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" fill="#585249">q = T_lo * (-N^-1)</text>
+          <line x1="500" y1="74" x2="528" y2="74" stroke="#70685f" stroke-width="1.8" marker-end="url(#arrow-muted)" />
+
+          <rect x="532" y="50" width="160" height="48" rx="8" fill="#f3efe8" stroke="#d9d1c5" />
+          <text x="612" y="72" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#1d1b18">4. Wraparound NTT</text>
+          <text x="612" y="88" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" fill="#585249">q * N (3-NTT tail)</text>
+          <line x1="692" y1="74" x2="720" y2="74" stroke="#70685f" stroke-width="1.8" marker-end="url(#arrow-muted)" />
+
+          <rect x="724" y="50" width="136" height="48" rx="8" fill="#ebe5db" stroke="#d9d1c5" />
+          <text x="792" y="72" text-anchor="middle" font-family="Inter, sans-serif" font-size="12.5" font-weight="600" fill="#1d1b18">5. Carry Scan</text>
+          <text x="792" y="88" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" fill="#585249">~2.5x slower on 5090</text>
+
+          <line x1="20" y1="132" x2="860" y2="132" stroke="#e5dfd5" stroke-dasharray="5 5" />
+
+          <!-- Bottom Row: Half-Sample LBSF -->
+          <text x="20" y="168" font-family="Inter, sans-serif" font-size="13" font-weight="700" fill="#b44b25">FIBONACCI / LUCAS HALF-SAMPLE FOLDING (LBSF) &mdash; 2 TRANSFORMS / BIT</text>
+          <rect x="20" y="186" width="185" height="54" rx="10" fill="#f6e7df" stroke="#dfbaa9" stroke-width="1.5" />
+          <text x="112" y="209" text-anchor="middle" font-family="Inter, sans-serif" font-size="13" font-weight="700" fill="#822f12">1. Forward DCT-IV</text>
+          <text x="112" y="227" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" fill="#7c3e27">Lucas basis (76b/limb)</text>
+          <line x1="205" y1="213" x2="237" y2="213" stroke="#b44b25" stroke-width="2" marker-end="url(#arrow-accent)" />
+
+          <rect x="242" y="186" width="150" height="54" rx="10" fill="#ffffff" stroke="#dfbaa9" stroke-width="1.5" />
+          <text x="317" y="209" text-anchor="middle" font-family="Inter, sans-serif" font-size="13" font-weight="700" fill="#1d1b18">Pointwise Square</text>
+          <text x="317" y="227" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" fill="#585249">4x31 Shoup RNS</text>
+          <line x1="392" y1="213" x2="424" y2="213" stroke="#b44b25" stroke-width="2" marker-end="url(#arrow-accent)" />
+
+          <rect x="429" y="186" width="185" height="54" rx="10" fill="#f6e7df" stroke="#dfbaa9" stroke-width="1.5" />
+          <text x="521" y="209" text-anchor="middle" font-family="Inter, sans-serif" font-size="13" font-weight="700" fill="#822f12">2. Inverse DCT-II</text>
+          <text x="521" y="227" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" fill="#7c3e27">Garners CRT to i128</text>
+          <line x1="614" y1="213" x2="646" y2="213" stroke="#b44b25" stroke-width="2" marker-end="url(#arrow-accent)" />
+
+          <rect x="651" y="186" width="209" height="54" rx="10" fill="#e2f0ee" stroke="#9ec5c0" stroke-width="1.5" />
+          <text x="755" y="209" text-anchor="middle" font-family="Inter, sans-serif" font-size="13" font-weight="700" fill="#144d47">Origami Fold + Carry</text>
+          <text x="755" y="227" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="11" fill="#1d6b63">0 extra NTTs, 3 passes</text>
+
+          <!-- Origami fold arc -->
+          <path d="M 792 252 C 745 292, 690 292, 668 250" fill="none" stroke="#1d6b63" stroke-width="2" stroke-dasharray="4 3" marker-end="url(#arrow-muted)" />
+          <text x="730" y="294" text-anchor="middle" font-family="Inter, sans-serif" font-size="11.5" font-weight="600" fill="#144d47">Upper tail folds back onto lower digits mod 5F_p</text>
+        </svg>
+      </div>
+    </section>
+
+    <section class="prose">
+      <p>
+        Equally important is knowing where this trick <em>stops</em> working. The reflection identity only holds for 2nd-order Lucas sequences (like Fibonacci <em>F<sub>p</sub></em> and Lucas numbers <em>L<sub>p</sub></em>) whose characteristic polynomial has constant term &plusmn;1. Order-3 sequences like Tribonacci numbers or arbitrary RSA-style odd integers have no 2-term fold—which is why <strong>MontMul</strong> keeps generic 5-NTT Montgomery on by default and gates 2-NTT Lucas folding behind an explicit <code>--features lbsf</code> opt-in.
+      </p>
+
+      <h2>4. Two more tricks that matter on real GPUs</h2>
+      <p>
+        Halving the transform count gets you most of the way there, but running thousands of GPU-hours on consumer RTX 5090 cards exposes two practical bottlenecks:
+      </p>
+      <ul>
+        <li>
+          <strong>Throw away composites before ever touching an FFT.</strong> Most Fibonacci numbers at prime indices are divisible by tiny factors of the form <code>q = 2kp &plusmn; 1</code>. A two-pass RTX 5090 sieve testing candidate factors up to 2<sup>65</sup>&ndash;2<sup>66</sup> (0.103 nanoseconds per divisor up to 2<sup>64</sup>) eliminates ~25% of survivors while consuming only ~2% of the total campaign runtime.
+        </li>
+        <li>
+          <strong>Protect against silent bit flips without ECC memory.</strong> Gaming GPUs don't have server ECC RAM. A single flipped bit 4 million squarings into a 15-minute run ruins the whole test. Using <strong>Gerbicz&ndash;Li checkpointing</strong> (verifying a compact algebraic receipt every 200,000 steps) catches hardware glitches automatically and rolls back only the bad segment, for just <strong>4.78% overhead</strong> (<code>880.8 s</code> bare graph &rarr; <code>922.9 s</code> full verified runtime at <em>p</em> = 12M).
+        </li>
+      </ul>
+    </section>
+
+    <section class="wide" id="calculator">
+      <div class="card">
+        <h2 style="margin-top:0;">5. What it actually costs on rented RTX 5090s</h2>
+        <p style="font-family: var(--sans); font-size: 15px; color: var(--ink-muted); margin-bottom: 22px;">
+          Calibrated directly to live RTX 5090 (<code>sm_120</code>) measurements: <code>922.9 s/candidate</code> at <em>p</em> = 12M (4&times;31-bit Shoup LBSF + 100-step CUDA Graph + Gerbicz&ndash;Li verification) plus two-pass GPU sieving. Adjust GPU rental price and cluster size below.
+        </p>
+
+        <div class="calc-grid">
+          <div>
+            <div class="control-group">
+              <div class="control-label">
+                <span>Search Milestone (from p = 12,000,017)</span>
+              </div>
+              <select id="milestone-select">
+                <option value="44h">44-hour sanity run (p &rarr; 12,007,393 &middot; 0.2% chance)</option>
+                <option value="p50">50% probability (p &rarr; 14,471,543 &middot; E = ln 2)</option>
+                <option value="e1" selected>Expected 1 prime / 63.2% odds (p &rarr; 15,722,507)</option>
+                <option value="p90">90% probability (p &rarr; 22,354,477 &middot; E = ln 10)</option>
+                <option value="full">Full 12M&ndash;24M sweep (p &rarr; 23,999,999 &middot; 92.3%)</option>
+              </select>
+            </div>
+
+            <div class="control-group">
+              <div class="control-label">
+                <span>RTX 5090 Hourly Rate</span>
+                <span class="control-val" id="price-val">$0.466 / GPU-hr</span>
+              </div>
+              <input id="price-range" type="range" min="0.30" max="1.20" step="0.005" value="0.466" />
+            </div>
+
+            <div class="control-group" style="margin-bottom:0;">
+              <div class="control-label">
+                <span>Number of RTX 5090 GPUs</span>
+                <span class="control-val" id="gpus-val">8 GPUs</span>
+              </div>
+              <input id="gpus-range" type="range" min="1" max="64" step="1" value="8" />
+            </div>
+          </div>
+
+          <div class="calc-readout">
+            <div style="font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:0.06em; color:var(--ink-muted);">
+              Estimated Cloud Budget
+            </div>
+            <div class="big-cost" id="out-cost">$14,560</div>
+            <div class="mini-stats">
+              <div><span>Total 5090 GPU-hours</span><strong id="out-hours">31,245 h</strong></div>
+              <div><span>Wall-clock time</span><strong id="out-days">162.7 days</strong></div>
+              <div><span>Full PRP tests needed</span><strong id="out-cands">84,675</strong></div>
+              <div><span>Hit probability P(&ge;1 prime)</span><strong id="out-prob">63.2%</strong></div>
+            </div>
+          </div>
+        </div>
+
+        <div style="overflow-x:auto; margin-top:26px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Milestone (from p = 12M)</th>
+                <th class="num">End index p</th>
+                <th class="num">PRP candidates</th>
+                <th class="num">GPU-hours (5090)</th>
+                <th class="num">Est. cost @ $0.466/hr</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Our 44h Vast.ai sanity check (0.2%)</td>
+                <td class="num">12,007,393</td>
+                <td class="num">169</td>
+                <td class="num">44 h</td>
+                <td class="num">$20.50</td>
+              </tr>
+              <tr>
+                <td>50% probability (<em>E</em> = ln 2)</td>
+                <td class="num">14,471,543</td>
+                <td class="num">56,385</td>
+                <td class="num">18,614 h</td>
+                <td class="num">$8,674</td>
+              </tr>
+              <tr class="highlight">
+                <td>Expected 1.0 prime (63.2% odds)</td>
+                <td class="num">15,722,507</td>
+                <td class="num">84,675</td>
+                <td class="num">31,245 h</td>
+                <td class="num">$14,560</td>
+              </tr>
+              <tr>
+                <td>90% probability (<em>E</em> = ln 10)</td>
+                <td class="num">22,354,477</td>
+                <td class="num">234,246</td>
+                <td class="num">135,035 h</td>
+                <td class="num">$62,926</td>
+              </tr>
+              <tr>
+                <td>Full [12M, 24M] sweep (92.3% odds)</td>
+                <td class="num">23,999,999</td>
+                <td class="num">271,606</td>
+                <td class="num">174,082 h</td>
+                <td class="num">$81,122</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="prose" id="rust-gpu">
+      <h2>6. Pure Rust on CUDA (no .cu files)</h2>
+      <p>
+        After prototyping in CUDA C++, we rebuilt the engine into <a href="https://crates.io/crates/montmul"><strong>montmul v0.2.0</strong></a> as a pure-Rust crate. Both the generic 5-NTT M31&times;M61 Montgomery engine and the opt-in 4&times;31-bit Shoup 2-NTT LBSF engine compile directly from <code>#[no_std]</code> Rust to NVIDIA PTX using <a href="https://github.com/NVlabs/cuda-oxide"><code>cuda-oxide</code></a>—and ship prebuilt PTX inside the crate so downstream users don't even need a CUDA compiler installed to run on a Linux GPU.
+      </p>
+      <p>
+        Even on generic odd numbers without Fibonacci folding, a single RTX 5090 runs 1.54 million 100,000-bit modular squarings per second—matching <strong>416 Apple M5 GMP cores</strong> (and scaling cleanly to 1,505 core-equivalents across four 5090s).
+      </p>
+    </section>
+
+    <section class="wide">
+      <div class="card">
+        <figure>
+          <img src="assets/headline.png" alt="Fermat tests per hour against modulus size across RTX 5090, RTX 3060, and CPU GMP" />
+          <figcaption>
+            Generic Montgomery throughput (without special-form folding) across modulus sizes: one RTX 5090 matches ~416 M5 GMP cores at 100k bits, and four 5090s scale linearly to 1,505 core-equivalents. Special-form <code>lbsf</code> adds another ~2.5&times; speedup on Fibonacci and Lucas indices.
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="prose">
+      <h2>7. Try it yourself</h2>
+      <p>
+        Whether you want batched million-bit modular multiplication for any odd modulus or want to test Fibonacci/Lucas candidates with Gerbicz&ndash;Li verification, it takes two commands:
+      </p>
+<pre><code># Generic Montgomery Strong Miller-Rabin + Gerbicz-Li (works for any odd N)
+cargo install montmul
+montmul prp --index 802 --seq tribonacci --engine montgomery --strong --gerbicz-li 100,2 --backend cpu
+
+# Special-form 2-NTT Half-Sample LBSF (Fibonacci &amp; Lucas only; add `gpu` on Linux CUDA)
+cargo run --release --features lbsf -- \
+  prp --index 569 --seq fibonacci --engine lbsf --strong --gerbicz-li 100,2 --backend cpu</code></pre>
+      <p>
+        For the past twenty years, finding record Fibonacci primes meant donating spare CPU cycles or footing enormous compute bills. With consumer Blackwell GPUs and a base change that folds numbers instead of dividing them, the next record sits around the price of a used Honda Civic.
+      </p>
+    </section>
+  </main>
+
+  <footer>
+    <strong>Sources &amp; Further Reading</strong>
+    <ul>
+      <li><a href="https://github.com/ShayManor/MontMul">MontMul source code &amp; pure-Rust CUDA kernels on GitHub</a> &middot; <a href="https://crates.io/crates/montmul">montmul v0.2.0 on crates.io</a></li>
+      <li><a href="https://oeis.org/A001605">OEIS A001605</a> &amp; <a href="https://mathworld.wolfram.com/FibonacciPrime.html">Wolfram MathWorld: Fibonacci Prime</a> (records for proven <em>F<sub>201,107</sub></em> and probable prime <em>F<sub>11,964,299</sub></em> by Ryan Propper &amp; Sergey Batalov, June 2025)</li>
+      <li><a href="https://www.mersenne.org/primes/press/M136279841.html">GIMPS press release for <em>M<sub>136,279,841</sub></em></a> (October 2024 cloud GPU campaign; reported ~$2M cost context)</li>
+    </ul>
+  </footer>
+
+  <script>
+    (function () {
+      const data = {
+        "44h":  { hours: 44.0,      cands: 169,     prob: "0.2%" },
+        "p50":  { hours: 18613.55,  cands: 56385,   prob: "50.0%" },
+        "e1":   { hours: 31244.80,  cands: 84675,   prob: "63.2%" },
+        "p90":  { hours: 135034.84, cands: 234246,  prob: "90.0%" },
+        "full": { hours: 174081.64, cands: 271606,  prob: "92.3%" }
+      };
+      const msEl = document.getElementById("milestone-select");
+      const prEl = document.getElementById("price-range");
+      const gpEl = document.getElementById("gpus-range");
+
+      function update() {
+        const m = data[msEl.value];
+        const price = parseFloat(prEl.value);
+        const gpus = parseInt(gpEl.value, 10);
+        const cost = m.hours * price;
+        const days = m.hours / (24.0 * gpus);
+
+        document.getElementById("price-val").textContent = "$" + price.toFixed(3) + " / GPU-hr";
+        document.getElementById("gpus-val").textContent = gpus + (gpus === 1 ? " GPU" : " GPUs");
+        document.getElementById("out-cost").textContent = "$" + Math.round(cost).toLocaleString("en-US");
+        document.getElementById("out-hours").textContent = Math.round(m.hours).toLocaleString("en-US") + " h";
+        document.getElementById("out-days").textContent =
+          days < 2 ? (m.hours / gpus).toFixed(1) + " hours" : days.toFixed(1) + " days";
+        document.getElementById("out-cands").textContent = m.cands.toLocaleString("en-US");
+        document.getElementById("out-prob").textContent = m.prob;
+      }
+
+      msEl.addEventListener("change", update);
+      prEl.addEventListener("input", update);
+      gpEl.addEventListener("input", update);
+      update();
+    })();
+  </script>
+</body>
+</html>
