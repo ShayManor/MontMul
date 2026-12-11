@@ -553,12 +553,12 @@ impl LbsfGpu {
                 let l_u32 = gl.block_steps as u32;
                 let g_per_blk = l_u32 / GRAPH_CHUNK;
                 let n_blocks_gl = min_steps / l_u32;
-                if n_blocks_gl > 0 {
+                if n_blocks_gl >= 2 {
                     let g_chk = capture_graph_100(&d_chk_slots, &d_chk_step_base)?;
                     let seg_blocks = gl.blocks_per_check as u32;
                     let mask_l = (Integer::from(1) << l_u32) - 1u32;
                     let mut blk_done = 0u32;
-                    while blk_done < n_blocks_gl {
+                    while n_blocks_gl - blk_done >= 2 {
                         let todo = seg_blocks.min(n_blocks_gl - blk_done);
                         let seg_start = cur_step;
                         for sb in &mut sbufs {
@@ -629,8 +629,10 @@ impl LbsfGpu {
                             for (s, sb) in sbufs.iter().enumerate() {
                                 let lhs = dev.download(&sb.c_lhs);
                                 let rhs = dev.download(&sb.c_rhs);
+                                let vl = eval_lbsf_dc(&lhs, params.h, &fold_mods[s]).modulo(&n_mods[s]);
+                                let vr = eval_lbsf_dc(&rhs, params.h, &fold_mods[s]).modulo(&n_mods[s]);
                                 gl_checks[s] += 1;
-                                if lhs != rhs {
+                                if vl != vr {
                                     all_ok = false;
                                 }
                             }
